@@ -287,7 +287,7 @@ func (s *RTSPServer) handleOptions(client *RTSPClient, request *RTSPRequest) {
 
 func (s *RTSPServer) handleDescribe(client *RTSPClient, request *RTSPRequest) {
 	// Generate SDP for the camera stream
-	sdp := s.generateSDP(client.stream.camera, request.URL)
+	sdp := s.generateSDP(client.stream.camera, request.URL, client.stream.webrtcBridge.hevcParams.sprop())
 
 	headers := map[string]string{
 		"CSeq":          strconv.Itoa(request.CSeq),
@@ -513,7 +513,9 @@ func (s *RTSPServer) handleUnsupportedMethod(client *RTSPClient, request *RTSPRe
 	sendRTSPResponse(client.conn, 501, "Not Implemented", headers, "")
 }
 
-func (s *RTSPServer) generateSDP(camera *storage.CameraInfo, baseURL string) string {
+// hevcSprop carries the stream's known HEVC parameter sets (see
+// hevcParameterSets); it is empty before the first keyframe arrives.
+func (s *RTSPServer) generateSDP(camera *storage.CameraInfo, baseURL, hevcSprop string) string {
 	sdp := "v=0\r\n"
 	sdp += fmt.Sprintf("o=- %d %d IN IP4 0.0.0.0\r\n", time.Now().Unix(), time.Now().Unix())
 	sdp += "s=Tuya Camera Stream\r\n"
@@ -551,7 +553,11 @@ func (s *RTSPServer) generateSDP(camera *storage.CameraInfo, baseURL string) str
 				// H.265/HEVC
 				videoSdp += "m=video 0 RTP/AVP 96\r\n"
 				videoSdp += "a=rtpmap:96 H265/90000\r\n"
-				videoSdp += "a=fmtp:96 profile-id=1\r\n"
+				if hevcSprop != "" {
+					videoSdp += "a=fmtp:96 profile-id=1;" + hevcSprop + "\r\n"
+				} else {
+					videoSdp += "a=fmtp:96 profile-id=1\r\n"
+				}
 			} else {
 				// H.264
 				videoSdp += "m=video 0 RTP/AVP 96\r\n"

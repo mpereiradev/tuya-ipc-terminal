@@ -40,9 +40,11 @@ type WebRTCBridge struct {
 	mqttClient     *tuya.MQTTClient
 	cameraClient   *tuya.MQTTCameraClient
 	rtpForwarder   *RTPForwarder
+	hevcParams     hevcParameterSets
 
 	// State
 	connected bool
+	stopped   bool
 	waiter    utils.Waiter
 	mutex     sync.RWMutex
 
@@ -89,6 +91,10 @@ func (wb *WebRTCBridge) Start() error {
 		return errors.New("bridge already connected")
 	}
 
+	if wb.stopped {
+		return errors.New("bridge already stopped")
+	}
+
 	core.Logger.Info().Msgf("Starting WebRTC bridge for camera: %s", wb.camera.DeviceName)
 
 	// Create HTTP client with session
@@ -120,7 +126,7 @@ func (wb *WebRTCBridge) Start() error {
 		return fmt.Errorf("failed to connect to MQTT: %v", err)
 	}
 
-	if err = wb.mqttClient.Connected.Wait(); err != nil {
+	if err = waitWithTimeout(&wb.mqttClient.Connected, connectTimeout); err != nil {
 		return fmt.Errorf("MQTT connection failed: %v", err)
 	}
 
@@ -155,7 +161,7 @@ func (wb *WebRTCBridge) Start() error {
 		return fmt.Errorf("failed to create offer: %v", err)
 	}
 
-	if err = wb.waiter.Wait(); err != nil {
+	if err = waitWithTimeout(&wb.waiter, connectTimeout); err != nil {
 		return fmt.Errorf("failed to establish connection: %v", err)
 	}
 
@@ -165,14 +171,35 @@ func (wb *WebRTCBridge) Start() error {
 	return nil
 }
 
+// A camera that never answers would otherwise block Start forever while the
+// stream holds its lock, freezing every RTSP client of the server.
+const connectTimeout = 20 * time.Second
+
+func waitWithTimeout(w *utils.Waiter, timeout time.Duration) error {
+	done := make(chan error, 1)
+	go func() { done <- w.Wait() }()
+
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(timeout):
+		err := fmt.Errorf("timed out after %v", timeout)
+		w.Done(err)
+		return err
+	}
+}
+
+// Stop releases everything Start may have opened, including after a failed
+// or timed-out Start, so MQTT and peer connections don't leak.
 func (wb *WebRTCBridge) Stop() {
 	wb.mutex.Lock()
 	defer wb.mutex.Unlock()
 
-	if !wb.connected {
+	if wb.stopped {
 		return
 	}
 
+	wb.stopped = true
 	wb.connected = false
 
 	core.Logger.Info().Msgf("Stopping WebRTC bridge for camera: %s", wb.camera.DeviceName)
@@ -276,6 +303,7 @@ func (wb *WebRTCBridge) setupPeerConnection(webRTCConfig *tuya.WebRTCConfig) err
 					// DataChannel; the RTSP SDP declares 96, and clients drop
 					// packets whose type doesn't match.
 					packet.PayloadType = 96
+					wb.hevcParams.observe(packet.Payload)
 					wb.rtpForwarder.ForwardVideoPacket(packet)
 				case wb.rtpForwarder.audioSSRC:
 					wb.rtpForwarder.ForwardAudioPacket(packet)

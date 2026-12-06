@@ -121,6 +121,8 @@ func (s *RTSPServer) Start() error {
 	// Start cleanup routine
 	go s.cleanupRoutine()
 
+	go s.sessionKeepaliveRoutine()
+
 	return nil
 }
 
@@ -333,18 +335,16 @@ func (s *RTSPServer) getOrCreateStream(camera *storage.CameraInfo, streamResolut
 	stream := NewCameraStream(camera, streamResolution, user, s.storageManager, s)
 	stream.connecting = true
 
+	// A failed bridge never recovers, so the stream is torn down even with
+	// clients attached: they get disconnected and their reconnect builds a
+	// fresh stream instead of hanging on one that no longer receives media.
 	stream.webrtcBridge.OnError = func(err error) {
+		stream.mutex.Lock()
+		defer stream.mutex.Unlock()
+
 		if stream.active || stream.connecting {
 			core.Logger.Error().Err(err).Msgf("WebRTC error for camera %s", camera.DeviceName)
-
-			// Only stop if no clients are connected
-			stream.mutex.Lock()
-			clientCount := len(stream.clients)
-			stream.mutex.Unlock()
-
-			if clientCount == 0 {
-				stream.stopStreamInternal()
-			}
+			stream.stopStreamInternal()
 		}
 	}
 
@@ -354,11 +354,13 @@ func (s *RTSPServer) getOrCreateStream(camera *storage.CameraInfo, streamResolut
 	return stream, nil
 }
 
-func (s *RTSPServer) removeStream(streamId string) {
+// removeStream only deletes the entry if it still points to stream: a
+// replacement created under the same id after a failure must stay mapped.
+func (s *RTSPServer) removeStream(streamId string, stream *CameraStream) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	if _, exists := s.streams[streamId]; exists {
+	if current, exists := s.streams[streamId]; exists && current == stream {
 		delete(s.streams, streamId)
 		core.Logger.Trace().Msgf("Removed stream %s from server map", streamId)
 	}
@@ -370,18 +372,22 @@ func (s *RTSPServer) addClient(client *RTSPClient) {
 	s.clients[client.session] = client
 }
 
+// The stream lock can be held for a whole camera connection attempt, so it
+// must never be awaited while holding the server lock.
 func (s *RTSPServer) removeClient(sessionID string) {
 	s.mutex.Lock()
-	defer s.mutex.Unlock()
+	client, exists := s.clients[sessionID]
+	delete(s.clients, sessionID)
+	s.mutex.Unlock()
 
-	if client, exists := s.clients[sessionID]; exists {
-		// Remove client from stream
-		if client.stream != nil {
-			client.stream.RemoveClient(sessionID)
-		}
+	if !exists {
+		return
+	}
 
-		client.conn.Close()
-		delete(s.clients, sessionID)
+	client.conn.Close()
+
+	if client.stream != nil {
+		client.stream.RemoveClient(sessionID)
 	}
 }
 
@@ -430,15 +436,22 @@ func (s *RTSPServer) cleanupRoutine() {
 
 func (s *RTSPServer) cleanupInactiveStreams() {
 	s.mutex.Lock()
-	defer s.mutex.Unlock()
+	streams := make([]*CameraStream, 0, len(s.streams))
+	for _, stream := range s.streams {
+		streams = append(streams, stream)
+	}
+	s.mutex.Unlock()
 
 	now := time.Now()
-	for deviceID, stream := range s.streams {
-		// Remove streams inactive for more than 5 minutes
-		if now.Sub(stream.lastActivity) > 5*time.Minute && len(stream.clients) == 0 {
+	for _, stream := range streams {
+		stream.mutex.Lock()
+		inactive := now.Sub(stream.lastActivity) > 5*time.Minute && len(stream.clients) == 0
+		stream.mutex.Unlock()
+
+		if inactive {
 			core.Logger.Trace().Msgf("Cleaning up inactive stream for camera: %s", stream.camera.DeviceName)
 			stream.Stop()
-			delete(s.streams, deviceID)
+			s.removeStream(stream.streamId, stream)
 		}
 	}
 }
@@ -506,12 +519,17 @@ func (cs *CameraStream) SetShutdownDelay(delay time.Duration) {
 }
 
 func (cs *CameraStream) Stop() {
-	// Clear all clients first
+	cs.mutex.Lock()
+	sessions := make([]string, 0, len(cs.clients))
 	for sessionID := range cs.clients {
+		sessions = append(sessions, sessionID)
+	}
+	cs.mutex.Unlock()
+
+	for _, sessionID := range sessions {
 		cs.RemoveClient(sessionID)
 	}
 
-	// Stop the stream
 	cs.stopStream()
 }
 
@@ -519,7 +537,9 @@ func (cs *CameraStream) startStream() {
 	cs.mutex.Lock()
 	defer cs.mutex.Unlock()
 
-	if cs.active {
+	// Not connecting means an earlier attempt already failed and stopped
+	// this stream; its bridge can't be started again.
+	if cs.active || !cs.connecting {
 		return
 	}
 
@@ -567,10 +587,16 @@ func (cs *CameraStream) stopStreamInternal() {
 		cs.webrtcBridge.Stop()
 	}
 
+	// Without media the clients would wait forever; closing them makes RTSP
+	// consumers (e.g. Frigate) reconnect and get a fresh stream.
+	for _, client := range cs.clients {
+		client.conn.Close()
+	}
+
 	// Remove from server map in a separate goroutine to avoid potential deadlock
 	go func() {
 		if cs.server != nil {
-			cs.server.removeStream(cs.streamId)
+			cs.server.removeStream(cs.streamId, cs)
 		}
 	}()
 }

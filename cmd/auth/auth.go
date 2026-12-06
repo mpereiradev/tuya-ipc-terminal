@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/cookiejar"
@@ -384,7 +385,10 @@ func runTestUser(cmd *cobra.Command, args []string) error {
 		fmt.Printf("✗ Session is invalid: %v\n", err)
 		fmt.Println("Try refreshing the session with:")
 		fmt.Printf("  tuya-ipc-terminal auth refresh %s %s\n", regionName, email)
-		return nil
+
+		// A non-zero exit lets health checks detect the expired session.
+		cmd.SilenceUsage = true
+		return errors.New("session is invalid")
 	}
 
 	fmt.Printf("✓ Session is valid for user %s (%s)\n", user.SessionData.LoginResult.Nickname, email)
@@ -499,7 +503,13 @@ func promptAuthMethod() string {
 	}
 }
 
+// TUYA_PASSWORD allows non-interactive logins (services, scripts); the RTSP
+// server reads the same variable to log in again when the session expires.
 func promptPassword() (string, error) {
+	if password := os.Getenv("TUYA_PASSWORD"); password != "" {
+		return password, nil
+	}
+
 	fmt.Print("Enter password: ")
 
 	password, err := term.ReadPassword(int(syscall.Stdin))
@@ -522,26 +532,15 @@ func performPasswordAuthentication(region tuya.Region, email, countryCode string
 		return nil, fmt.Errorf("failed to get password: %v", err)
 	}
 
-	httpClient := createHTTPClientWithSession(nil)
-
 	fmt.Println("\nAuthenticating with email/password...")
 
 	if countryCode == "" {
 		countryCode = region.Continent
 	}
 
-	loginResult, err := tuya.PasswordLogin(httpClient, serverHost, email, password, countryCode)
+	sessionData, err := tuya.LoginWithPassword(serverHost, region.Name, email, password, countryCode)
 	if err != nil {
 		return nil, fmt.Errorf("password authentication failed: %v", err)
-	}
-
-	sessionData := &tuya.SessionData{
-		LoginResult:   loginResult,
-		Cookies:       extractCookies(httpClient, serverHost),
-		LastValidated: time.Now(),
-		ServerHost:    serverHost,
-		Region:        region.Name,
-		UserEmail:     loginResult.Email,
 	}
 
 	return sessionData, nil

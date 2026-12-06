@@ -91,9 +91,20 @@ Brazilian accounts can use the `brazil` shortcut instead, which targets the
 # Refresh expired session
 ./tuya-ipc-terminal auth refresh eu-central user@example.com
 
-# Test session validity
+# Test session validity (exits with status 1 when the session is invalid)
 ./tuya-ipc-terminal auth test eu-central user@example.com
 ```
+
+#### Keeping the Session Alive
+
+Tuya web sessions have no refresh token and expire after a period without use.
+While `rtsp start` runs, it touches every stored session every 30 minutes to
+keep it alive. If a session is lost anyway and the `TUYA_PASSWORD` environment
+variable is set, the server logs in again with email/password and stores the
+new session; otherwise it logs an error asking for `auth refresh`.
+
+`TUYA_PASSWORD` also makes `auth add --password` and `auth refresh --password`
+non-interactive.
 
 #### 🌍 Regional Information
 

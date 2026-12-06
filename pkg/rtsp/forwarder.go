@@ -346,6 +346,8 @@ func (rf *RTPForwarder) ForwardAudioPacket(packet *rtp.Packet) {
 }
 
 func (rf *RTPForwarder) Stop() {
+	rf.mutex.Lock()
+
 	// Reset SSRCs
 	rf.videoSSRC = 0
 	rf.audioSSRC = 1
@@ -354,8 +356,14 @@ func (rf *RTPForwarder) Stop() {
 	rf.firstVideoPacket = true
 	rf.firstAudioPacket = true
 
-	// Clear all clients
+	sessions := make([]string, 0, len(rf.clients))
 	for sessionID := range rf.clients {
+		sessions = append(sessions, sessionID)
+	}
+
+	rf.mutex.Unlock()
+
+	for _, sessionID := range sessions {
 		rf.RemoveClient(sessionID)
 	}
 
@@ -457,9 +465,21 @@ func (rf *RTPForwarder) sendInterleavedRTP(conn net.Conn, channel byte, rtpData 
 	// Send header + data in one write to avoid fragmentation
 	fullPacket := append(header, rtpData...)
 
-	if _, err := conn.Write(fullPacket); err != nil {
+	// Forwarding runs under the forwarder read lock: a client that stops
+	// reading must not block it. The deadline is cleared afterwards because
+	// the same connection also carries RTSP responses.
+	conn.SetWriteDeadline(time.Now().Add(tcpWriteTimeout))
+	_, err := conn.Write(fullPacket)
+	conn.SetWriteDeadline(time.Time{})
+
+	if err != nil {
+		// Closing ends the client's RTSP read loop, which removes it, instead
+		// of failing on every packet until then.
+		conn.Close()
 		return err
 	}
 
 	return nil
 }
+
+const tcpWriteTimeout = 5 * time.Second
